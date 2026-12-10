@@ -16,6 +16,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.logits_processor import (
+    SHARDED_GREEDY_TOKENS,
     LogitsProcessorOutput,
     SamplingMaskOutput,
     SamplingMaskStatus,
@@ -169,6 +170,12 @@ class Sampler(nn.Module):
             logprob_logits: Optional pre-watermark logits for returned log probabilities.
         """
         logits = logits_output.next_token_logits
+        if (
+            logits_output.next_token_logits_vocab_shard == SHARDED_GREEDY_TOKENS
+            and sampling_info.facts.all_greedy
+            and not return_logprob
+        ):
+            return logits
         _trace_e2e_sampler(
             "forward_enter",
             logits_shape=tuple(logits.shape),

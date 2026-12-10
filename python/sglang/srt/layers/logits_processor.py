@@ -141,6 +141,7 @@ def _runtime_optimized_vocab_shards_enabled() -> bool:
 VERIFY_VOCAB_SHARDS = "vocab_shards"
 VERIFY_FULL_LOGITS = "full_logits"
 VERIFY_LOGITS_VARIANTS = (VERIFY_VOCAB_SHARDS, VERIFY_FULL_LOGITS)
+SHARDED_GREEDY_TOKENS = "sharded_greedy_tokens"
 
 _GFX1250_LMHEAD = None
 
@@ -463,6 +464,8 @@ class LogitsMetadata:
 
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
+    # Plain DECODE: compute greedy token ids directly from vocabulary shards.
+    decode_sharded_greedy: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -632,6 +635,15 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        self.sharded_decode_greedy = (
+            envs.SGLANG_OPT_DECODE_SHARDED_GREEDY.get()
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_tp_lm_head_all_to_all
+            and not return_full_logits
+        )
+        self._sharded_decode_greedy_logged = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -711,6 +723,57 @@ class LogitsProcessor(nn.Module):
             and not info.facts.seeded,
         ) and spec_allows_vocab_shards(get_spec())
 
+    def decode_uses_sharded_greedy(self, forward_batch: ForwardBatch) -> bool:
+        if not (
+            self.sharded_decode_greedy
+            and forward_batch.forward_mode.is_decode()
+            and not forward_batch.return_logprob
+            and not envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+        ):
+            return False
+        info = forward_batch.sampling_info
+        if info is None or not info.facts.all_greedy:
+            return False
+        from sglang.srt.speculative.sharded_verify import (
+            sampling_allows_vocab_shards,
+        )
+
+        return (
+            sampling_allows_vocab_shards(
+                info.facts,
+                return_logprob=forward_batch.return_logprob,
+                has_local_keys=False,
+            )
+            and info.grammar_mask is None
+            and not info.has_custom_logit_processor
+        )
+
+    def _batch_decode_sharded_greedy(self, forward_batch: ForwardBatch) -> bool:
+        if not self.sharded_decode_greedy:
+            return False
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_capture_logits_variant,
+            get_is_capture_mode,
+        )
+
+        if get_is_capture_mode():
+            return (
+                forward_batch.forward_mode.is_decode()
+                and get_capture_logits_variant() == VERIFY_VOCAB_SHARDS
+            )
+        return self.decode_uses_sharded_greedy(forward_batch)
+
+    def _decode_sharded_greedy_active(
+        self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
+    ) -> bool:
+        return (
+            self.sharded_decode_greedy
+            and logits_metadata.decode_sharded_greedy
+            and logits_metadata.forward_mode.is_decode()
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        )
+
     def _batch_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         if not self.sharded_verify:
             return False
@@ -756,8 +819,10 @@ class LogitsProcessor(nn.Module):
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             token_indices_to_pool = logits_metadata.token_indices_to_pool
             verify_vocab_shards = self._batch_vocab_shards(logits_metadata)
+            decode_sharded_greedy = self._batch_decode_sharded_greedy(logits_metadata)
             logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
             logits_metadata.verify_vocab_shards = verify_vocab_shards
+            logits_metadata.decode_sharded_greedy = decode_sharded_greedy
 
         # Autotune dummy run discards this output. `is False` not `not`: None
         # means no autotune pass, which must not skip. Placed before the MIS /
@@ -845,6 +910,25 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            if self._decode_sharded_greedy_active(lm_head, logits_metadata):
+                if not self._sharded_decode_greedy_logged:
+                    self._sharded_decode_greedy_logged = True
+                    logger.info(
+                        "LogitsProcessor: sharded greedy decode active (rows=%d, vocab=%d)",
+                        pruned_states.shape[0],
+                        self.vocab_size,
+                    )
+                shard_logits = self._get_shard_logits(
+                    pruned_states, lm_head, logits_metadata
+                )
+                next_token_ids = self.deferred_argmax(shard_logits)
+                return LogitsProcessorOutput(
+                    next_token_logits=next_token_ids,
+                    next_token_logits_vocab_shard=SHARDED_GREEDY_TOKENS,
+                    hidden_states=hidden_states_to_store,
+                    last_hidden_states=last_hidden_states_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(

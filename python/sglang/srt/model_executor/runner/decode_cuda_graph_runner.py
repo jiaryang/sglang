@@ -163,6 +163,15 @@ def _attention_variant_during_prep(attention_variant):
         _set_capture_attention_variant(before)
 
 
+def _sharded_decode_logits_processor(model) -> Optional[LogitsProcessor]:
+    processors = [
+        module
+        for module in model.modules()
+        if isinstance(module, LogitsProcessor) and module.sharded_decode_greedy
+    ]
+    return processors[0] if len(processors) == 1 else None
+
+
 def _sharded_verify_logits_processor(model) -> Optional[LogitsProcessor]:
     processors = [
         module
@@ -307,6 +316,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     # The target-verify logits formats, (None,) unless the target shards its verify
     logits_graph_variants: tuple = (None,)
     _verify_logits_processor: Optional[LogitsProcessor] = None
+    _decode_sharded_logits_processor: Optional[LogitsProcessor] = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _draft_metadata_glue = False
     _target_metadata_glue = False
@@ -472,9 +482,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and not model_runner.is_draft_worker
             else None
         )
+        self._decode_sharded_logits_processor = (
+            _sharded_decode_logits_processor(model_runner.model)
+            if self._verify_logits_processor is None
+            and self.capture_forward_mode == ForwardMode.DECODE
+            and not model_runner.is_draft_worker
+            else None
+        )
         self.logits_graph_variants = (
             VERIFY_LOGITS_VARIANTS
-            if self._verify_logits_processor is not None
+            if (
+                self._verify_logits_processor is not None
+                or self._decode_sharded_logits_processor is not None
+            )
             else (None,)
         )
 
@@ -845,13 +865,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self, forward_batch: ForwardBatch, *, padded: bool = False
     ) -> Optional[str]:
         processor = self._verify_logits_processor
-        if processor is None:
-            return None
-        # The full-logits graph gathers the vocabulary of every padding row too;
-        # a padded replay keeps shards so the consumer gathers only real rows.
-        if padded or processor.verify_uses_vocab_shards(forward_batch):
-            return VERIFY_VOCAB_SHARDS
-        return VERIFY_FULL_LOGITS
+        if processor is not None:
+            # The full-logits graph gathers the vocabulary of every padding row too;
+            # a padded replay keeps shards so the consumer gathers only real rows.
+            if padded or processor.verify_uses_vocab_shards(forward_batch):
+                return VERIFY_VOCAB_SHARDS
+            return VERIFY_FULL_LOGITS
+        decode_processor = self._decode_sharded_logits_processor
+        if decode_processor is not None:
+            if decode_processor.decode_uses_sharded_greedy(forward_batch):
+                return VERIFY_VOCAB_SHARDS
+            return VERIFY_FULL_LOGITS
+        return None
 
     def _replay_pads_rows(self, *, raw_bs: int, bs: int, is_ragged: bool) -> bool:
         # Every TP rank sees the same raw_bs and bucket list, hence the same
